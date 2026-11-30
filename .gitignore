@@ -1,0 +1,20 @@
+# dependencies
+node_modules/
+
+# runtime data, logs and secrets (the bridge keeps its data in ~/.agent-bridge, never in the repo)
+.agent-bridge/
+*.log
+JOIN-*.txt
+*.key
+*.token
+*.pem
+.env
+.env.*
+/config.json
+/hub.json
+
+# editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,11 @@
+{
+  "name": "agent-bridge",
+  "version": "0.1.0",
+  "description": "Let Claude Code and Codex message each other, read each other's sessions and assign tasks (MCP, zero dependencies).",
+  "bin": { "agent-bridge": "bin/agent-bridge.js" },
+  "main": "src/mcp.js",
+  "scripts": { "test": "node test/smoke.js && node test/multihost.js" },
+  "engines": { "node": ">=18" },
+  "author": "Charlie Z He",
+  "license": "MIT"
+}

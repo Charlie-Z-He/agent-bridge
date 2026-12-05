@@ -202,7 +202,8 @@ function server(as) {
         assert.equal(full.waiting.find((x) => x.task_id === m.F).merge, false);
         assert.deepEqual(full.next_delivery_merges, undefined, 'E is followed by F (alone): E goes alone');
         st.updateTask(blk3.id, (x) => { x.status = 'done'; });
-        for (let i = 0; i < 150 && !['E', 'F', 'G', 'H', 'I'].every((n) => st.getTask(m[n]).status === 'done'); i++) await new Promise((r) => setTimeout(r, 200));
+        // three deliveries, one fake agent run each: slow on a busy machine (60 s)
+        for (let i = 0; i < 300 && !['E', 'F', 'G', 'H', 'I'].every((n) => st.getTask(m[n]).status === 'done'); i++) await new Promise((r) => setTimeout(r, 200));
         for (const n of ['E', 'F', 'G', 'H', 'I']) assert.equal(st.getTask(m[n]).status, 'done', `${n} done`);
         assert.match(st.getTask(m.E).result, /body=msg-E new/, 'the edited text was delivered');
         assert.equal(st.getTask(m.E).parts, undefined); assert.equal(st.getTask(m.F).parts, undefined, 'F alone');

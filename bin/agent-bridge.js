@@ -141,6 +141,23 @@ async function main() {
       console.log(JSON.stringify(control.enqueue(JSON.parse(fs.readFileSync(0, 'utf8')))));
       return;
     }
+    case 'channel-note-capabilities': {
+      // Read-only: called by checks/channel_note.py of the managed channel (stdin ignored).
+      console.log(JSON.stringify(require('../src/channel-note').capabilities()));
+      return;
+    }
+    case 'channel-note': {
+      // Controlled continuation note: packet on stdin, receipt JSON on stdout (src/channel-note.js).
+      console.log(JSON.stringify(require('../src/channel-note').deliver(JSON.parse(fs.readFileSync(0, 'utf8')))));
+      return;
+    }
+    case 'channel-note-receipt': {
+      // agent-bridge channel-note-receipt <sequence> — the local delivery record, for reconciliation.
+      const cfg = require('../src/controlled').runtime();
+      if (!cfg) throw new Error('受控通道未启用');
+      console.log(JSON.stringify(require('../src/channel-note').receipt(cfg.db, Number(argv[1])), null, 2));
+      return;
+    }
     case 'run-task': {
       const t = await dispatch.runTask(argv[1]);
       process.exit(['done','awaiting_report','report_received'].includes(t.status) ? 0 : 1);
@@ -326,6 +343,26 @@ async function main() {
       console.log(`${who} may now: ${perms.join(', ') || 'nothing'} on this machine`);
       return;
     }
+    case 'antigravity': {
+      // agent-bridge antigravity send <to> <text> [--wait N] | read <to> [--after N] [--last N] | alias <name> <id> | aliases
+      const ag = require('../src/antigravity');
+      const sub = argv[1];
+      // Role mode: only a verified hub or service line (an exit outside the managed channel).
+      if (require('../src/controlled').rolesOn() && sub !== 'aliases') {
+        const v = require('../src/identity').cliIdentity('claude', process.env.CLAUDE_CODE_SESSION_ID);
+        if (!v.session) throw new Error(`antigravity: 无法确认调用方身份（${v.why}），受控通道开启时不执行。`);
+        require('../src/controlled').requireOrdinaryAllowed('claude', v.session, 'claude', v.session, true);
+      }
+      const wait = flag('wait'); const after = flag('after'); const last = flag('last');
+      let r;
+      if (sub === 'send') r = await ag.send(argv[2], argv.slice(3).join(' '), { wait_seconds: wait && wait !== true ? Number(wait) : 0 });
+      else if (sub === 'read') r = ag.read(argv[2], { after: after && after !== true ? Number(after) : -1, last: last && last !== true ? Number(last) : 6 });
+      else if (sub === 'alias') r = ag.setAlias(argv[2], argv[3]);
+      else if (sub === 'aliases') r = ag.aliases();
+      else throw new Error('usage: agent-bridge antigravity send <to> <text> [--wait N] | read <to> [--after N] [--last N] | alias <name> <id> | aliases');
+      console.log(JSON.stringify(r, null, 2));
+      return;
+    }
     case 'hosts': {
       const r = await require('../src/remote').hosts();
       console.log(`this machine: ${r.this_machine}`);
@@ -398,6 +435,54 @@ async function main() {
     }
     case 'install': return install(bool('dry-run'), bool('extras'));
     case 'autostart': return autostart(argv[1] || 'status');
+    case 'models': {
+      // agent-bridge models [thread|codex:<id>] [--below] [--since ISO] [--scan] [--json]: the per-turn model ledger
+      const below = bool('below'); const scan = bool('scan'); const json = bool('json'); const since = flag('since');
+      const m = require('../src/models');
+      // agent-bridge models plan <turn_id> [--run] | models drill [thread]: the model-floor redo.
+      // plan/drill only say what would be voided, rolled back and queued again; --run carries it out.
+      if (argv[1] === 'plan' || argv[1] === 'drill') {
+        const run = bool('run'); const rem = require('../src/remedy');
+        const pick = (r) => r.verdict === 'below' || r.verdict === 'exempt';
+        const recs = argv[1] === 'plan'
+          ? m.query({}).filter((r) => r.turn_id === argv[2]).slice(-1)
+          : m.query({ thread: argv[2], since: since && since !== true ? since : undefined }).filter((r) => pick(r) && !r.service);
+        if (!recs.length) throw new Error(argv[1] === 'plan' ? `no ledger record for turn ${argv[2]}` : 'no below-floor or exempt turns in the ledger');
+        if (run) {
+          if (argv[1] !== 'plan') throw new Error('--run takes one turn: agent-bridge models plan <turn_id> --run');
+          if (require('../src/controlled').rolesOn()) {
+            const v = require('../src/identity').cliIdentity('claude', process.env.CLAUDE_CODE_SESSION_ID);
+            if (!v.session) throw new Error(`models plan --run: 无法确认调用方身份（${v.why}），受控通道开启时不执行。`);
+            require('../src/controlled').requireOrdinaryAllowed('claude', v.session, 'claude', v.session, true);
+          }
+          return console.log(JSON.stringify(await rem.run(recs[0]), null, 2));
+        }
+        return console.log(JSON.stringify(recs.map((r) => ({ dry_run: true, ...rem.plan(r, { drill: true }) })), null, 2));
+      }
+      if (scan) m.tick();
+      const rows = m.query({ thread: argv[1], below, since: since && since !== true ? since : undefined });
+      if (json) return console.log(JSON.stringify(rows, null, 2));
+      const p = m.policy();
+      console.log(`# floor for work lines: ${p.floor.model} ${p.floor.effort}; service lines may use any model. ${rows.length} turn(s).`);
+      for (const r of rows) console.log(`${r.started}  ${r.line}  ${r.role}  ${r.model || '?'} ${r.effort || '?'}  ${r.trigger || '?'}  ${r.verdict}${r.exempt ? ` (${r.exempt})` : ''}${r.task ? `  ${r.task}` : ''}${r.job ? `  job ${r.job}` : ''}  turn ${r.turn_id}`);
+      return;
+    }
+    case 'codex': {
+      // agent-bridge codex wake <thread> [--wait N] [--force]: run a desktop thread's queued messages
+      // without bringing the Codex app to the front (codex://threads/wake/<id>).
+      const force = bool('force'); const wait = flag('wait');
+      if (argv[1] !== 'wake' || !argv[2]) throw new Error('usage: agent-bridge codex wake <thread id | prefix | codex://threads/<id>> [--wait SECONDS] [--force]');
+      // Role mode: only a verified hub or service line, as for antigravity.
+      if (require('../src/controlled').rolesOn()) {
+        const v = require('../src/identity').cliIdentity('claude', process.env.CLAUDE_CODE_SESSION_ID);
+        if (!v.session) throw new Error(`codex wake: 无法确认调用方身份（${v.why}），受控通道开启时不执行。`);
+        require('../src/controlled').requireOrdinaryAllowed('claude', v.session, 'claude', v.session, true);
+      }
+      const r = await require('../src/codexwake').wake(argv[2], { force, waitSeconds: wait && wait !== true ? Number(wait) : 0 });
+      console.log(JSON.stringify(r, null, 2));
+      if (!r.woken || r.started === false) process.exitCode = 3;
+      return;
+    }
     case 'codex-threads': {
       // agent-bridge codex-threads [--cwd DIR] [--archived|--active] [--search TEXT] [--limit N] [--emptied] [--json]
       return require('../src/codexthreads').list({

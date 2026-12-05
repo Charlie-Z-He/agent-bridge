@@ -139,7 +139,7 @@ function config() {
   const user = readJson(p('config.json'), {});
   const c = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
   for (const a of AGENTS) Object.assign(c[a], user[a] || {});
-  for (const k of ['maxDispatchDepth', 'dispatchTimeoutMinutes', 'queuedStartWaitHours']) if (user[k] != null) c[k] = user[k];
+  for (const k of ['maxDispatchDepth', 'dispatchTimeoutMinutes', 'queuedStartWaitHours', 'modelPolicy']) if (user[k] != null) c[k] = user[k];
   if (process.env.AGENT_BRIDGE_CLAUDE_BIN) c.claude.bin = process.env.AGENT_BRIDGE_CLAUDE_BIN;
   if (process.env.AGENT_BRIDGE_CODEX_BIN) c.codex.bin = process.env.AGENT_BRIDGE_CODEX_BIN;
   for (const a of AGENTS) if (c[a].bin === a) c[a].bin = discoverBin(a) || a;

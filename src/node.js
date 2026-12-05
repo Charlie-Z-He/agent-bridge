@@ -184,6 +184,8 @@ async function run({ log = (s) => console.log(`[${new Date().toISOString().slice
   (async () => { for (;;) { if (stop) return; try { await pushOnce(); } catch (e) { status.error = e.message; writeStatus(); } await sleep(1000); } })();
   // Managed channel: hand-offs waiting for a Claude worker's listener (secretary reminder, liaison escalation).
   (async () => { for (;;) { if (stop) return; try { if (require('./controlled').rolesOn()) require('./wake').tick(); } catch (e) { log(`wake watch failed: ${e.message}`); } await sleep(30000); } })();
+  // Per-turn model ledger of the Codex lines; alerts for turns below the model floor (src/models.js).
+  (async () => { for (;;) { if (stop) return; try { if (require('./store').config().modelPolicy?.enabled !== false && require('./controlled').rolesOn()) { const m = require('./models'); await m.remedyAll(m.tick()); } } catch (e) { log(`model audit failed: ${e.message}`); } await sleep(30000); } })();
   // Managed channel: control pointers (one fixed sentence per recipient; acked on delivery evidence).
   (async () => { for (;;) { if (stop) return; try { if (require('./controlled').rolesOn()) require('./pointers').tick(); } catch (e) { log(`pointers failed: ${e.message}`); } await sleep(5000); } })();
   // Managed channel: Codex threads' held sends, verified through the app's own record of the call.

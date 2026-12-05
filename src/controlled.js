@@ -350,4 +350,4 @@ async function run(t) {
     return finish('failed',String(e.message));
   }
 }
-module.exports={enqueue,run,manages,rolesOn,outboundOn,splitAgent,runtime,collaboration,wakeJob,wakeConfig,call,stopRecord,stoppedLine,parseLine,requireOrdinaryAllowed,allowedInto,isQueueAdmin,isMonitorAdmin,readJob,view,views};
+module.exports={enqueue,run,manages,rolesOn,outboundOn,splitAgent,runtime,collaboration,wakeJob,wakeConfig,call,stopRecord,stoppedLine,parseLine,requireOrdinaryAllowed,allowedInto,isQueueAdmin,isMonitorAdmin,readJob,view,views,readDbFor:readDb};

@@ -90,6 +90,8 @@ async function runListened(t, timeoutMs) {
        (m.source_verified === true && m.from_session===sid && !m.to_host)));
     for (const r of replies) {
       relayed.add(r.id);
+      // A direct reply (sent straight to the asking machine): close the task, never send it again.
+      if (r.direct_reply) { if (!finished) { finished = true; finishDirect(t, r); } continue; }
       if (!finished) { finished = true; finishSession(t, true, r.body, { delivery: 'listen' }); }
       else {
         relaySend(t, (e) => store.updateTask(t.id, (x) => { x.reply_refused = e.message; }), {
@@ -137,7 +139,21 @@ function waiterAck(id) {
   return w && w.until > Date.now() ? [w.session || ''] : undefined;
 }
 
-function finishSession(t, ok, result, extra = {}) {
+// Arguments for a headless `codex exec resume` that keep the thread's own model and effort (its
+// last turn_context) instead of the global default; `used` says what was passed and from where.
+function threadModelArgs(sessionId, template, args) {
+  const tr = require('./transcripts');
+  let m = null;
+  try { const f = tr.findFile('codex', sessionId); m = f && tr.codexLastModel(f); } catch {}
+  const at = template.includes('exec') && template.includes('resume') ? template.indexOf('{session}') : -1;
+  const set = [];
+  if (m && m.model) set.push('-c', `model=${m.model}`);
+  if (m && m.effort) set.push('-c', `model_reasoning_effort=${m.effort}`);
+  if (!set.length || at < 1) return { args, used: { model: null, effort: null, source: 'global default (~/.codex/config.toml)' } };
+  return { args: [...args.slice(0, at), ...set, ...args.slice(at)], used: { model: m.model, effort: m.effort, source: "the thread's last turn" } };
+}
+
+function finishSession(t, ok, result, extra = {}, { noRelay = false } = {}) {
   // Cleared (queue clear / withdraw --force) while its worker still waited: stays cancelled, no message.
   if (store.getTask(t.id).status === 'cancelled') return store.getTask(t.id);
   // A forwarded message (no_reply_relay): the answer stays in the thread; sending it back would
@@ -146,7 +162,8 @@ function finishSession(t, ok, result, extra = {}) {
   // The reply the bridge collected from the target session itself: its sender (that session) is
   // known, so in role mode it is routed as from that session (a hub's answer reaches the hub
   // that asked; into a worker line it is refused — then kept on the task, not lost, not retried).
-  if (!store.getTask(t.id).no_reply_relay) relaySend(t, (e) => { relayRefused = e.message; }, {
+  // noRelay: the conversation already sent its answer straight to the asking machine (a direct reply).
+  if (!noRelay && !store.getTask(t.id).no_reply_relay) relaySend(t, (e) => { relayRefused = e.message; }, {
     source_verified: true,
     acked_by: waiterAck(t.id),
     from: t.to, from_session: t.session.id, to: t.from, to_session: t.from_session, task_id: t.id, thread: t.thread || t.id,
@@ -165,10 +182,67 @@ function finishSession(t, ok, result, extra = {}) {
   return done;
 }
 
+// ---------- direct replies to a listen delivery ----------
+// A listening conversation may answer a message from another machine with bridge_send host=<that
+// machine> (reply_to = the message this worker delivered). The answer then goes straight there and
+// never passes this worker, so the delivery would stay "running" and hold up the session's queue.
+// The sending MCP server records a local receipt instead (only for the verified target session of
+// that very delivery, back to the machine and session that asked); the worker closes the task with
+// it and does not relay it a second time.
+const lc = (s) => String(s || '').toLowerCase();
+function directResult(r) {
+  return `${r.body}\n\n(answered directly on ${r.direct_reply.host}: message ${r.direct_reply.id})`;
+}
+function finishDirect(t, r) {
+  return finishSession(t, true, directResult(r), { delivery: 'listen', direct_reply: r.direct_reply }, { noRelay: true });
+}
+function noteDirectReply({ reply_to, from_session, to_host, to_session, remote_id, body }) {
+  if (!reply_to || !from_session || !to_host || !remote_id) return null;
+  const sid = lc(from_session);
+  const original = store.allMessages().find((m) => m.id === reply_to);
+  if (!original || !original.task_id || lc(original.to_session) !== sid) return null;
+  let t; try { t = store.getTask(original.task_id); } catch { return null; }
+  if (t.mode !== 'session' || t.to !== 'claude' || !t.session || lc(t.session.id) !== sid) return null;
+  if (!t.dispatch || t.dispatch.message !== reply_to || t.dispatch.delivery !== 'listen') return null;
+  if (!t.from_host || lc(t.from_host) !== lc(to_host)) return null;
+  if (to_session && lc(to_session) !== lc(t.from_session)) return null;
+  const receipt = store.withLock('direct-reply', () => {
+    const dup = store.allMessages().find((m) => m.direct_reply && m.direct_reply.id === remote_id && lc(m.direct_reply.host) === lc(to_host));
+    if (dup) return { ...dup, duplicate: true };
+    const m = { id: store.newId('msg'), ts: store.now(), from: 'claude', to: t.from, body: String(body || ''),
+      from_session: t.session.id, to_session: t.id, reply_to, task_id: t.id, thread: t.thread || t.id,
+      from_host: store.hostName() || undefined, source_verified: true, direct_reply: { host: lc(to_host), id: remote_id } };
+    store.appendMessage(m);
+    return m;
+  });
+  // Its worker is gone (machine restarted): close the task here, so the queue moves on.
+  const cur = store.getTask(t.id);
+  if (!receipt.duplicate && ['open', 'running'].includes(cur.status) && !workerAlive(cur)) finishDirect(cur, receipt);
+  return receipt;
+}
+
 // Send a relayed reply; a managed-channel refusal is handed to onRefused instead of breaking the caller.
 function relaySend(t, onRefused, msg) {
   try { return store.sendMessage({...msg,to_host:t.from_host || undefined,reply_relay:true}); }
   catch (e) { if (e.code === 'MANAGED_ROUTE' || e.code === 'MANAGED_CONFIG') { onRefused(e); return null; } throw e; }
+}
+
+// The app runs a thread's queue only while it has the thread loaded (writer lock held); an app
+// thread it has unloaded would wait until the user opens it. Wake it in the background
+// (codex://threads/wake/<id>: no navigation, no focus) - only threads the app's own records know,
+// never when it holds the thread already. codex.wakeAfterQueue: false turns this off.
+async function wakeQueued(t, cfg) {
+  if (cfg.wakeAfterQueue === false) return;
+  try {
+    const tr = require('./transcripts');
+    const app = tr.codexAppThread(t.session.id);
+    if (!app || !app.app || tr.codexWriterLocked(t.session.id) === true) return;
+    const w = require('./codexwake');
+    await w._open(w.link(t.session.id));
+    store.updateTask(t.id, (x) => { x.dispatch = { ...x.dispatch, woken: store.now() }; });
+  } catch (e) {
+    store.updateTask(t.id, (x) => { x.dispatch = { ...x.dispatch, wake_error: String(e.message || e).slice(0, 300) }; });
+  }
 }
 
 // Deliver into a thread owned by the Codex desktop app via `codex queue`. The app picks the
@@ -202,6 +276,7 @@ async function runQueued(t, cfg, cwd, timeoutMs) {
     });
     if (q.code !== 0) return finishSession(t, false, `codex queue failed (exit ${q.code}):\n${q.out.trim()}`);
     store.updateTask(t.id, (x) => { x.dispatch = { ...x.dispatch, queued: store.now(), queue_output: q.out.trim().slice(0, 500) }; });
+    await wakeQueued(t, cfg);
   }
 
   // Wait for the app to run the turn. The message now sits in Codex's own queue, which the app
@@ -275,7 +350,11 @@ function takeTurn(id) {
     const me = store.getTask(id);
     if (!isWaiting(me)) return false;
     const others = pendingInto(me.session.id).filter((x) => x.id !== id);
-    if (others.some((x) => !isWaiting(x) && workerAlive(x))) return false; // one is being delivered
+    // One is being delivered: it holds the queue until it is answered (or its worker is gone).
+    const all = others.some((x) => !isWaiting(x)) ? store.allMessages() : [];
+    const answered = (x) => !!(x.dispatch && x.dispatch.message) &&
+      all.some((m) => m.reply_to === x.dispatch.message && m.to_session === x.id && m.source_verified === true);
+    if (others.some((x) => !isWaiting(x) && workerAlive(x) && !answered(x))) return false;
     if (others.filter(isWaiting).some((x) => byPos(x, me) < 0)) return false; // not first in line
     // Merge: the messages waiting right behind this one go out with it, as one turn. Stops at
     // the first message that opted out (merge: false / priority front), so order is kept.
@@ -646,12 +725,17 @@ function runTask(id) {
   }
   const outFile = store.p('logs', `${id}.reply.txt`);
   let args = cfg.args;
+  let resumeModel = null;
   if (isSession) {
     args = cfg.resumeArgs.map((a) => a.replace('{session}', t.session.id).replace('{out}', outFile));
     if (t.session.fork && t.to === 'claude') args = [...args, '--fork-session'];
+    // A headless Codex resume otherwise runs with the global default of ~/.codex/config.toml, not
+    // the model the thread was using: keep the thread's own (its last turn_context), and say so.
+    if (t.to === 'codex') resumeModel = threadModelArgs(t.session.id, cfg.resumeArgs, args);
+    if (resumeModel) args = resumeModel.args;
   }
 
-  store.updateTask(id, (x) => { x.status = 'running'; x.assignee = t.to; x.dispatch = { ...(x.dispatch || {}), cwd, cmd: [cfg.bin, ...args].join(' ') }; });
+  store.updateTask(id, (x) => { x.status = 'running'; x.assignee = t.to; x.dispatch = { ...(x.dispatch || {}), cwd, cmd: [cfg.bin, ...args].join(' '), ...(resumeModel ? { resume_model: resumeModel.used } : {}) }; });
 
   return new Promise((resolve) => {
     // .cmd shims on Windows need a shell; args are fixed flags, the prompt travels on stdin.
@@ -687,7 +771,8 @@ function runTask(id) {
       const cliError = result.length < 600 ? require('./health').explainFailure(t.to, `${result}\n${stderr}`) : null;
       const ok = code === 0 && !err && !cliError;
       if (cliError) result = `${cliError}\n\n(${t.to} CLI output: ${result.trim().slice(0, 300)})`;
-      const note = ok && headless ? '\n\n(delivered headlessly: this turn ran in a separate process. It is in the conversation\'s transcript, but a window that has the conversation open does not show it until the app is restarted, so the user there has not seen it. For live delivery, have the user run /listen in that conversation.)' : '';
+      let note = ok && headless ? '\n\n(delivered headlessly: this turn ran in a separate process. It is in the conversation\'s transcript, but a window that has the conversation open does not show it until the app is restarted, so the user there has not seen it. For live delivery, have the user run /listen in that conversation.)' : '';
+      if (ok && resumeModel) note += `\n\n(headless resume of a Codex thread, run with ${resumeModel.used.model ? `model ${resumeModel.used.model}${resumeModel.used.effort ? ` (${resumeModel.used.effort})` : ''} from ${resumeModel.used.source}` : `the ${resumeModel.used.source}`})`;
       if (isSession && (require('./controlled').rolesOn() || require('./controlled').outboundOn()))
         return resolve(finishSession(t,ok,result+note,{exit_code:code,error:err ? String(err) : undefined}));
       store.sendMessage({
@@ -777,4 +862,4 @@ async function waitFor(id, seconds) {
   return t;
 }
 
-module.exports = { finishSession, startDispatch, startSessionSend, waitFor, runTask, buildPrompt, buildSessionPrompt, queueOf, withdraw, clear, move, edit, release, adoptQueued, deliverMessageToThread };
+module.exports = { noteDirectReply, finishSession, startDispatch, startSessionSend, waitFor, runTask, buildPrompt, buildSessionPrompt, queueOf, withdraw, clear, move, edit, release, adoptQueued, deliverMessageToThread };

@@ -492,6 +492,36 @@ function tools(me, peer, ctx = {}) {
       },
     },
     {
+      name: 'bridge_antigravity',
+      description: 'Talk to a Google Antigravity (Gemini) conversation on this machine. action send: deliver text into the conversation ' +
+        '(it arrives there as a system message) and, with wait_seconds, wait for its answer. action read: the latest user/system/assistant ' +
+        'messages (last, default 6) or those after a step index (after). action alias: register a short name for a conversation id. ' +
+        'The Antigravity app must be running. Sending reaches another agent: only with the user\'s go-ahead.',
+      inputSchema: {
+        type: 'object',
+        required: ['action'],
+        properties: {
+          action: { type: 'string', enum: ['send', 'read', 'alias', 'aliases'] },
+          to: { type: 'string', description: 'conversation id (uuid) or a registered alias such as "neon"' },
+          message: { type: 'string', description: 'send: the text' },
+          wait_seconds: { type: 'number', description: 'send: wait up to this long (max 600) for the answer. Default 0.' },
+          after: { type: 'number', description: 'read: only steps after this index (send returns after_idx)' },
+          last: { type: 'number', description: 'read: how many recent messages (default 6)' },
+          name: { type: 'string', description: 'alias: the short name' },
+        },
+      },
+      run: async (a) => {
+        const ag = require('./antigravity');
+        // Role mode: an exit outside the managed channel, so only verified hub and service lines.
+        if (rolesOn()) taskActor(a);
+        if (a.action === 'send') return ag.send(a.to, a.message, { wait_seconds: a.wait_seconds });
+        if (a.action === 'read') return ag.read(a.to, { after: a.after == null ? -1 : a.after, last: a.last || 6 });
+        if (a.action === 'alias') return ag.setAlias(a.name, a.to);
+        if (a.action === 'aliases') return ag.aliases();
+        throw new Error('unknown action');
+      },
+    },
+    {
       name: 'bridge_queue',
       description: 'Messages waiting in line to go into a session (sent with bridge_session_send queue: true). Waiting messages are merged: when one\'s turn comes, it and the ones waiting right behind it go out as ONE turn. ' +
         'action list (default): what is being delivered and what waits, in order (full: true for whole texts). edit: replace the text of one of YOUR waiting messages (text) or add to its end (append). ' +
@@ -621,7 +651,25 @@ function serve(me) {
       const v = verifying ? require('./identity').mcpIdentity(me, envSession, args.my_session) : { session: null };
       if (ctl.outboundOn() && !v.session) throw Object.assign(new Error(`出站核实：发送方未核实（${v.why || '没有可核实的会话'}），未发往 ${host}。`), { code: 'MANAGED_ROUTE' });
       return remote.call(host, name, args, { agent: me, session: v.session || args.my_session || envSession || null, verified: !!v.session }, timeout)
-        .then((result) => ({ host, result }));
+        .then((result) => {
+          // A direct answer to a message another machine delivered here (reply_to): leave a local
+          // receipt so that delivery is closed and stops holding up this session's queue (src/dispatch.js).
+          if (name === 'bridge_send' && args.reply_to && v.session && result && result.id) {
+            try {
+              const r = dispatch.noteDirectReply({ reply_to: args.reply_to, from_session: v.session, to_host: host, to_session: args.to_session, remote_id: result.id, body: args.body });
+              if (r) return { host, result, closed_task: r.task_id };
+            } catch {}
+          }
+          // A question into a session on the other machine, marked "expect a reply": keep the await here,
+          // where the reply arrives, so it reaches this conversation (hook) and is reminded if it does not.
+          if (name === 'bridge_session_send' && args.expect_reply && result && result.task_id) {
+            try {
+              const asker = v.session || args.my_session || envSession || null;
+              if (asker) require('./expect').awaitReply({ task_id: result.task_id, thread: result.session && result.session.id, asked_by: asker, question: args.message, remote: { host, to: args.agent || null } });
+            } catch {}
+          }
+          return { host, result };
+        });
     }
     if (host && !mh) throw new Error('this machine is not joined to a hub, so host cannot be used');
     const a = { ...args }; delete a.host;

@@ -140,7 +140,7 @@ function observe(id, now = Date.now()) {
     .filter(t=>t.mode==='session' && t.session?.id===id && !t.merged_into);
   for (const t of require('./controlled').views(items)) {
     if (t.status === 'report_received') continue;
-    if (t.status === 'awaiting_report') { o.awaiting_report=t.id; continue; }
+    if (t.status === 'awaiting_report') { o.awaiting_report=t.id; o.report_order=(t.controlled && t.controlled.id) || t.id; o.handed_off_at=(t.dispatch && t.dispatch.handed_off_at) || null; continue; }
     const d = t.dispatch || {};
     let since = null;
     if (t.status === 'open') since = t.created;                          // waiting in the bridge queue
@@ -175,6 +175,15 @@ function compare(e, o, now = Date.now(), aw = []) {
   } else if (!o.awaiting_report && e.state === 'working' && !o.running && !o.queued && o.quiet_minutes >= idleMin) {
     out.push({ level: 'alert', code: 'stalled', text: `预期在办，但已 ${o.quiet_minutes} 分钟没有在跑的轮次，队列也是空的${o.open_turn ? '（有一轮未结束，但很久没动，可能已中断）' : ''}` });
   }
+  // A controlled order was handed over and the thread has since finished a turn and stopped, but the
+  // control DB has no final report yet. The worker cannot say so by message, so this is the only
+  // signal that a report file is ready to collect, or that the thread stopped without filing one.
+  // Whatever the registered expectation says; keyed by the order, so every order is told once.
+  if (o.awaiting_report && !o.running && !o.open_turn && !o.delivering && o.last_activity &&
+      (!o.handed_off_at || o.last_activity > o.handed_off_at) && o.quiet_minutes >= finMin) {
+    out.push({ level: 'alert', code: `report_due:${o.report_order}`, report_due: o.report_order,
+      text: `已派受控单 ${o.report_order} 的线程已停（静默 ${o.quiet_minutes} 分钟），控制库尚未收到最终回报；请到该线登记的证据目录收件，没有回报文件则按未交回报处理` });
+  }
   if (e.state !== 'working' && o.running) out.push({ level: 'info', code: 'running', text: `预期${e.state}，实际有一轮在跑` });
   if (o.running && o.queued && o.queued_oldest_minutes >= queueMin) {
     out.push({ level: 'alert', code: 'queue_stuck', text: `线程一直在跑，发给它的 ${o.queued} 条消息最久已排队 ${o.queued_oldest_minutes} 分钟；可考虑推入原生队列（agent-bridge queue push / bridge_queue push_native）` });
@@ -187,7 +196,18 @@ function status({ now = Date.now() } = {}) {
   const d = load();
   let awaits = [];
   try { awaits = refreshAwaits(now); } catch {}
-  return Object.values(d.threads).map((e) => {
+  // A thread holding a handed-over controlled order is checked even when nobody registered an
+  // expectation for it: the order itself is the expectation.
+  const entries = Object.values(d.threads);
+  try {
+    for (const t of store.listTasks({ status: 'awaiting_report', limit: 1e6, includeDeliveries: true })) {
+      const id = t.mode === 'session' && t.controlled && t.session && t.session.id;
+      if (!id || entries.some((e) => e.thread === id)) continue;
+      const at = (t.dispatch && t.dispatch.handed_off_at) || t.created;
+      entries.push({ thread: id, state: 'working', note: `受控派工 ${t.controlled.id}`, set_at: at, set_by: null, auto: true, until: null });
+    }
+  } catch {}
+  return entries.map((e) => {
     const o = observe(e.thread, now);
     const aw = awaits.filter((x) => x.thread === e.thread && (e.auto_tasks ? Object.hasOwn(e.auto_tasks,x.task_id) : x.asked_at >= e.set_at));
     return { thread: e.thread, title: titleOf(e.thread), expected: e, observed: o, awaits: aw.map(x=>({task_id:x.task_id,state:x.queue_state})), findings: compare(e, o, now, aw.filter(x=>!x.invalid && x.queue_state!=='已撤回')) };
@@ -236,7 +256,10 @@ function check({ now = Date.now(), send = true } = {}) {
   if (send) {
     for (const [to, rs] of groups) {
       const lines = rs.map((r) => {
-        if (require('./controlled').rolesOn()) return `- ${r.thread}：实测与登记预期不符，请查看状态。`;
+        const due = r.findings.filter((f) => f.report_due).map((f) => f.report_due);
+        if (require('./controlled').rolesOn()) return due.length
+          ? `- ${r.thread}：已派受控单 ${due.join('、')} 的线程已停，尚未收到最终回报，请收件。`
+          : `- ${r.thread}：实测与登记预期不符，请查看状态。`;
         const e = r.expected; const o = r.observed;
         return `- ${r.title ? `「${r.title}」` : ''}(${r.thread})\n` +
           `  联络线预期：${e.state}${e.waiting_for ? `（等 ${e.waiting_for}）` : ''}${e.note ? ` — ${e.note}` : ''}${e.auto ? '（投件时自动登记）' : ''}，登记于 ${e.set_at.slice(0, 16).replace('T', ' ')}\n` +
@@ -305,17 +328,22 @@ const RECEIPTS = () => store.p('expect-receipts.json');
 const loadAwaits = () => store.readJson(AWAITS(), []);
 const saveAwaits = (a) => store.writeJsonAtomic(AWAITS(), a);
 
-function awaitReply({ task_id, thread, asked_by, question, now = Date.now() }) {
-  const t = store.getTask(task_id);
+// remote = { host, to }: the question was sent into a session on another machine (the task lives
+// there, not here). The reply still arrives in this machine's messages, so it is matched by task id
+// and the sending host; the other machine's thread cannot be observed from here.
+function awaitReply({ task_id, thread, asked_by, question, remote = null, now = Date.now() }) {
+  if (remote && !remote.host) throw new Error('remote await needs a host');
+  const t = remote ? { from_session: asked_by, created: new Date(now).toISOString(), details: question } : store.getTask(task_id);
   if (!t) throw new Error(`unknown task ${task_id}`);
   return store.withLock('expect-awaits',()=>{
     const prev=loadAwaits();
     const existing=prev.find(x=>x.task_id===task_id);
     if(existing) requireOwner(asked_by,existing.asked_by);
     const a = prev.filter((x) => x.task_id !== task_id);
-    if (require('./controlled').rolesOn()) requireOwner(asked_by,t.from_session);
+    if (!remote && require('./controlled').rolesOn()) requireOwner(asked_by,t.from_session);
     const q = String(question || t.details || t.title || '').replace(/\s+/g, ' ').trim();
     const rec = { task_id, thread: thread || (t.session && t.session.id) || null, asked_by: asked_by || t.from_session || null, asked_at: t.created || new Date(now).toISOString(), question: q.length > 80 ? `${q.slice(0, 80)}…` : q, reply: null, delivered: null, reminded: {} };
+    if (remote) rec.remote = { host: String(remote.host).toLowerCase(), to: remote.to || null };
     a.push(rec); saveAwaits(a);
     return rec;
   });
@@ -358,6 +386,19 @@ function refreshAwaitsLocked(now) {
   const receipts = store.readJson(RECEIPTS(), {});
   const msgs = store.allMessages();
   for (const x of a) {
+    if (x.remote) {
+      delete x.invalid; // an older process (no remote awaits) marks these "task missing"
+      const exactR = (m) => m.task_id === x.task_id && String(m.from_host || '').toLowerCase() === x.remote.host &&
+        (!m.from_session || !x.thread || m.from_session === x.thread) && m.to_session === x.asked_by;
+      if (x.reply && !msgs.some((m) => m.id === x.reply.msg_id && exactR(m))) { x.reply = null; x.delivered = null; x.reminded = {}; }
+      if (!x.reply) {
+        const m = msgs.find(exactR);
+        if (m) x.reply = { msg_id: m.id, at: m.ts, to_session: m.to_session || null, preview: m.body.replace(/\s+/g, ' ').slice(0, 120) };
+      }
+      x.queue_state = x.reply ? '已答' : `跨机等待（${x.remote.host}）`;
+      if (x.reply && !x.delivered && receipts[x.reply.msg_id]) x.delivered = receipts[x.reply.msg_id];
+      continue;
+    }
     const task = taskOrNull(x.task_id);
     // Its task is gone: this entry cannot be matched any more; mark it, keep going with the others.
     if (!task) { x.invalid = 'task missing'; x.queue_state = '任务记录缺失'; continue; }
@@ -417,6 +458,12 @@ function awaitFindings(now = Date.now(), rows = refreshAwaits(now)) {
       out.push({ ...x, code: 'undelivered', due: ageMs >= grace * 60e3, text: `答复已到 ${age} 分钟仍未送达联络线（${x.reply.msg_id}${listened ? '' : '，联络线没有监听'}）` });
       continue;
     }
+    if (x.remote) {
+      // The other machine's thread cannot be observed from here: remind once when nothing came back in time.
+      const waited = Math.round((now - Date.parse(x.asked_at)) / 60e3);
+      if (waited >= cfgNum('expectRemoteNoReplyMinutes', 30)) out.push({ ...x, code: 'no_reply', due: true, text: `发往 ${x.remote.host} 已 ${waited} 分钟，没有对应答复（问题任务 ${x.task_id}；可用 bridge_task_get 带 host 查看）` });
+      continue;
+    }
     const t = taskOrNull(x.task_id);
     if (t && ['open', 'running'].includes(t.status)) continue; // still being delivered / answered
     const o = x.thread ? observe(x.thread, now) : null;
@@ -427,14 +474,26 @@ function awaitFindings(now = Date.now(), rows = refreshAwaits(now)) {
   return out;
 }
 
+const FU_REMINDED = () => store.p('expect-followups-reminded.json');
 function remindAwaits(now = Date.now()) {
   const d = load();
   const due = awaitFindings(now).filter((f) => f.due && !(f.reminded && f.reminded[f.code]));
-  if (!due.length) return [];
-  const to = liaisonSessions(d)[0] || due[0].asked_by;
+  // Follow-ups to the liaison still unseen after expectReplyDeliverMinutes: remind once each.
+  const lia0 = liaisonSessions(d)[0];
+  const fuRem = store.readJson(FU_REMINDED(), {});
+  const fuDue = lia0 ? followups(lia0, now).filter((m) => !fuRem[m.id] && now - Date.parse(m.ts) >= cfgNum('expectReplyDeliverMinutes', 10) * 60e3) : [];
+  if (!due.length && !fuDue.length) return [];
+  const to = lia0 || due[0].asked_by;
   const lines = due.map((f) => require('./controlled').rolesOn()
     ? `- ${f.task_id}：请核对派工回执。`
     : `- 问题「${f.question}」（${f.task_id}，线程 ${f.thread}）\n  ${f.code === 'undelivered' ? `答复 ${f.reply.msg_id}：${f.reply.preview}` : f.text}`);
+  for (const m of fuDue) lines.push(`- 追加消息 ${m.id}（${m.task_id || m.thread || ''}${m.from_host ? `，来自 ${m.from_host}` : ''}）：对方在第一次答复后又发来消息，联络线还没看到。`);
+  if (fuDue.length) {
+    for (const m of fuDue) fuRem[m.id] = new Date(now).toISOString();
+    const cut = now - 7 * 864e5;
+    for (const [k, v] of Object.entries(fuRem)) if (Date.parse(v) < cut) delete fuRem[k];
+    store.writeJsonAtomic(FU_REMINDED(), fuRem);
+  }
   if (d.secretary) {
     store.sendMessage({ notice: true,
       from: 'codex', to: 'claude', to_session: d.secretary, thread: 'expect-remind',
@@ -448,9 +507,22 @@ function remindAwaits(now = Date.now()) {
     for (const f of due) { const x = a.find((y) => y.task_id === f.task_id); if (x) { x.reminded = { ...(x.reminded || {}), [f.code]: new Date(now).toISOString() }; } }
     saveAwaits(a);
   });
-  return due.map((f) => f.task_id);
+  return [...due.map((f) => f.task_id), ...fuDue.map((m) => m.id)];
 }
 
+// Follow-ups: after the first answer, the asked conversation (also on another machine) may send more
+// ("sent a follow-up", e.g. the finished work). No await covers them, so they used to sit silently in
+// the inbox. Undelivered follow-ups to `session` (or, for a liaison id, to any liaison id) from the
+// last two days, newest last.
+const FOLLOWUP = /^💬 \S+ sent a follow-up in its session /;
+function followups(session, now = Date.now()) {
+  if (!session) return [];
+  const lia = liaisonSessions();
+  const receipts = store.readJson(RECEIPTS(), {});
+  const mine = (to) => to === session || (lia.includes(session) && lia.includes(to));
+  return store.allMessages().filter((m) => m.reply_relay && m.to_session && mine(m.to_session) &&
+    FOLLOWUP.test(String(m.body || '')) && !receipts[m.id] && now - Date.parse(m.ts) < 2 * 864e5);
+}
 // For the UserPromptSubmit hook of `session`: the undelivered replies, in full (cut), and the
 // threads that stopped without answering. Showing a reply here delivers it.
 function hookText(session, now = Date.now()) {
@@ -458,9 +530,19 @@ function hookText(session, now = Date.now()) {
   const lia = liaisonSessions();
   const mineAwait = (f) => f.asked_by === session || lia.includes(session);
   const fs_ = awaitFindings(now).filter(mineAwait);
-  if (!fs_.length) return '';
+  const fu = followups(session, now).filter((m) => require('./controlled').allowedInto('claude', session, m));
+  if (!fs_.length && !fu.length) return '';
+  const cut = (m) => (m.body.length > 1500 ? `${m.body.slice(0, 600)}\n…[${m.body.length - 1500} chars omitted; bridge_thread ${m.id}]…\n${m.body.slice(-900)}` : m.body);
+  const fuText = fu.slice(-5).map((m) => `--- 追加消息 ${m.id}（${m.task_id || m.thread || ''}，${m.ts}${m.from_host ? `，来自 ${m.from_host}` : ''}）\n${cut(m)}`);
+  const fuShown = fu.slice(-5).map((m) => m.id);
+  const fuMore = fu.length > 5 ? `\n\n…还有 ${fu.length - 5} 条追加消息：bridge_inbox` : '';
+  if (!fs_.length) {
+    noteDelivered(fuShown, { how: 'hook', by: session, to: session });
+    return `[agent-bridge] 新到的追加消息（对方在第一次答复之后又发来的）：\n\n${fuText.join('\n\n')}${fuMore}`;
+  }
   const byId = new Map(store.allMessages().map((m) => [m.id, m]));
-  const parts = []; const shown = [];
+  const parts = []; const shown = [...fuShown];
+  parts.push(...fuText);
   for (const f of fs_.slice(0, 5)) {
     if (f.code === 'undelivered') {
       const m = byId.get(f.reply.msg_id);
@@ -472,7 +554,7 @@ function hookText(session, now = Date.now()) {
     } else parts.push(`--- ⏳ ${f.text}；问题「${f.question}」`);
   }
   noteDelivered(shown, { how: 'hook', by: session, to: session });
-  return `[agent-bridge] 你在等的答复（之前没有送到你这里）：\n\n${parts.join('\n\n')}${fs_.length > 5 ? `\n\n…还有 ${fs_.length - 5} 条：agent-bridge expect status` : ''}`;
+  return `[agent-bridge] 你在等的答复（之前没有送到你这里）：\n\n${parts.join('\n\n')}${fs_.length > 5 ? `\n\n…还有 ${fs_.length - 5} 条：agent-bridge expect status` : ''}${fuMore}`;
 }
 
 function handed(msgId, toSession, by) {

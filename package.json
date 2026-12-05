@@ -4,7 +4,7 @@
   "description": "Let Claude Code and Codex message each other, read each other's sessions and assign tasks (MCP, zero dependencies).",
   "bin": { "agent-bridge": "bin/agent-bridge.js" },
   "main": "src/mcp.js",
-  "scripts": { "test": "node test/smoke.js && node test/multihost.js" },
+  "scripts": { "test": "node test/smoke.js && node test/multihost.js && node test/antigravity.js && node test/codex-wake.js && node test/codex-app-thread.js && node test/model-ledger.js && node test/model-remedy.js" },
   "engines": { "node": ">=18" },
   "author": "Charlie Z He",
   "license": "MIT"

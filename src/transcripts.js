@@ -306,11 +306,14 @@ function sessionInfo(agent, { id = 'latest', cwd, idleSeconds = 30 } = {}) {
   }
   const meta = codexMeta(file);
   sid = meta.id; scwd = meta.cwd;
+  // Only the LAST turn event decides. A running count over the whole rollout never recovers: a start
+  // whose end was never written (a message steered into a running turn, an app crash) would leave
+  // the thread "in a turn" for good, and a controlled hand-off would wait on it forever.
   let open = 0;
   const size = eachRecord(file, (r) => {
     if (r.type !== 'event_msg' || !r.payload) return;
-    if (r.payload.type === 'task_started') open++;
-    else if (r.payload.type === 'task_complete' || r.payload.type === 'turn_aborted') open = Math.max(0, open - 1);
+    if (r.payload.type === 'task_started') open = 1;
+    else if (r.payload.type === 'task_complete' || r.payload.type === 'turn_aborted') open = 0;
   }, { filter: (l) => l.includes('"event_msg"') && /"type":"(task_started|task_complete|turn_aborted)"/.test(l) });
   // An unfinished turn untouched for 10+ minutes was most likely interrupted, not still running.
   if (open > 0 && ageSec < 600) { busy = true; reasons.push('a turn was started and has not completed'); }
@@ -319,9 +322,58 @@ function sessionInfo(agent, { id = 'latest', cwd, idleSeconds = 30 } = {}) {
   // waits until the thread is idle, so "busy" does not block delivery there.
   // A thread started by `codex exec` (originator "codex_exec") may since have been opened in the
   // app, which then holds its writer lock: a headless resume would fail there, so queue it too.
+  // The writer lock is held only while the app has the thread loaded, so it alone is not enough: a
+  // `codex exec` thread the user took over in the app (a main thread rotated in by exec) went back to
+  // a headless resume as soon as the app unloaded it - with the global default model, not the
+  // thread's own, and without the app's connections. The app's own thread record decides as well.
   const locked = codexWriterLocked(sid);
-  const delivery = meta.originator === 'Codex Desktop' || locked ? 'queue' : 'resume';
-  return { agent, id: sid, file, cwd: scwd, originator: meta.originator, writer_locked: locked, open_turn: open > 0, delivery, size, updated: new Date(mtime).toISOString(), idle_seconds: ageSec, busy, busy_reasons: reasons };
+  const app = codexAppThread(sid);
+  const delivery = meta.originator === 'Codex Desktop' || locked || (app && app.app) ? 'queue' : 'resume';
+  return { agent, id: sid, file, cwd: scwd, originator: meta.originator, writer_locked: locked, app_thread: app ? app.app : null, app_reason: app ? app.reason : null, open_turn: open > 0, delivery, size, updated: new Date(mtime).toISOString(), idle_seconds: ageSec, busy, busy_reasons: reasons };
+}
+
+// Whether the Codex desktop app treats a thread as its own, from its state database
+// (~/.codex/state_<n>.sqlite, read-only): made in the app (originator "Codex Desktop"), or placed in a
+// sidebar section, pinned, or opened there (a read receipt - the app writes one when it shows the
+// thread). { app: true|false, reason } or null when it cannot be told (no database, unknown thread).
+function codexAppThread(id) {
+  if (!id || !/^[\w-]+$/.test(id)) return null;
+  let files = [];
+  try { files = fs.readdirSync(CODEX_DIR).filter((f) => /^state_\d+\.sqlite$/.test(f)); } catch { return null; }
+  files.sort((a, b) => Number(b.match(/\d+/)[0]) - Number(a.match(/\d+/)[0]));
+  if (!files.length) return null;
+  let db;
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    db = new DatabaseSync(path.join(CODEX_DIR, files[0]), { readOnly: true });
+    const row = db.prepare('SELECT originator, thread_section_id, is_pinned FROM threads WHERE id=?').get(id);
+    if (!row) return null;
+    if (row.originator === 'Codex Desktop') return { app: true, reason: 'made in the app' };
+    if (row.thread_section_id != null) return { app: true, reason: 'in an app sidebar section' };
+    if (row.is_pinned) return { app: true, reason: 'pinned in the app' };
+    let seen = null;
+    try { seen = db.prepare('SELECT 1 FROM thread_read_receipts WHERE thread_id=? LIMIT 1').get(id); } catch {}
+    if (seen) return { app: true, reason: 'opened in the app' };
+    return { app: false, reason: 'not opened in the app' };
+  } catch { return null; }
+  finally { try { db && db.close(); } catch {} }
+}
+
+// Model and reasoning effort of the thread's last turn (its last turn_context record), for a
+// headless resume to keep them instead of the global default of ~/.codex/config.toml.
+function codexLastModel(file) {
+  let last = null;
+  try {
+    eachRecord(file, (r) => { if (r.type === 'turn_context' && r.payload) last = r.payload; }, { filter: (l) => l.includes('"turn_context"') });
+  } catch { return null; }
+  if (!last) return null;
+  const s = last.collaboration_mode && last.collaboration_mode.settings || {};
+  const model = last.model || s.model || null;
+  const effort = last.effort || s.reasoning_effort || null;
+  return {
+    model: typeof model === 'string' && /^[\w.:\/-]{1,80}$/.test(model) ? model : null,
+    effort: typeof effort === 'string' && /^(none|minimal|low|medium|high|xhigh|max|ultra)$/.test(effort) ? effort : null,
+  };
 }
 
 // Whether another process (normally the Codex app with the thread open) holds the thread's writer
@@ -368,4 +420,4 @@ function codexReplyAfter(file, offset, marker) {
 
 const isInjected = (t) => looksInjected(clean(t));
 
-module.exports = { lastActivityMs, codexWriterLocked, listSessions, readSession, sessionInfo, codexReplyAfter, findFile, eachRecord, clean, isInjected, normPath };
+module.exports = { lastActivityMs, codexWriterLocked, codexAppThread, codexLastModel, listSessions, readSession, sessionInfo, codexReplyAfter, findFile, eachRecord, clean, isInjected, normPath };

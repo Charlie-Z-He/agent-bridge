@@ -26,7 +26,7 @@ function worktreesRoot() { return path.join(process.env.CODEX_HOME || path.join(
 const slash = (p) => String(p || '').replace(/\\/g, '/');
 
 // Talk to a temporary `codex app-server` over stdio.
-function withAppServer(fn, { timeoutMs = 60000 } = {}) {
+function withAppServer(fn, { timeoutMs = 60000, experimental = false } = {}) {
   const bin = store.config().codex.bin;
   return new Promise((resolve, reject) => {
     const p = spawn(bin, ['app-server', '--listen', 'stdio://'], { windowsHide: true, shell: store.needsShell(bin) });
@@ -50,7 +50,7 @@ function withAppServer(fn, { timeoutMs = 60000 } = {}) {
       p.stdin.write(JSON.stringify({ id, method, params }) + '\n');
     });
     (async () => {
-      await call('initialize', { clientInfo: { name: 'agent-bridge', title: 'agent-bridge (read-only thread list)', version: '1' } });
+      await call('initialize', { clientInfo: { name: 'agent-bridge', title: 'agent-bridge (read-only thread list)', version: '1' }, ...(experimental ? { capabilities: { experimentalApi: true } } : {}) });
       p.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n');
       return fn(call);
     })().then((v) => finish(null, v), (e) => finish(e));
@@ -125,4 +125,4 @@ async function list({ cwd, archived, search, limit = 50, repos = [] } = {}) {
   return { note: `${PROTOCOL_NOTE}. ${SNAPSHOT_NOTE}.`, count: threads.length, threads };
 }
 
-module.exports = { list, worktreeState, PROTOCOL_NOTE, SNAPSHOT_NOTE };
+module.exports = { list, worktreeState, withAppServer, PROTOCOL_NOTE, SNAPSHOT_NOTE };

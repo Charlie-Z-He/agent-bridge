@@ -329,11 +329,11 @@ dispatch 时运行的命令。默认值：
 ## 测试
 
 ```powershell
-npm test                      # smoke、multihost、antigravity、codex-wake、codex-app-thread、model-ledger、model-remedy
+npm test   # 启动两个 MCP 服务器 + 假的代理程序，覆盖聊天、任务生命周期、dispatch、深度限制、会话读取
 node test/channel-note.js     # test/ 下任一文件都可以单独运行
 ```
 
-全部离线：每个存储都用临时目录，用假的代理程序代替真实命令行。打开 SQLite 文件的测试（`channel-note`、`antigravity`、`codex-app-thread`、`model-remedy`）需要 Node ≥ 22.13，所以 `npm test` 也需要。有些测试会在临时存储里启动脱离父进程的工作进程；运行被中断时，请检查有没有遗留的 `node … run-task` 进程。
+`npm test` 现在依次运行 smoke、multihost、antigravity、codex-wake、codex-app-thread、model-ledger、model-remedy 七个文件。全部离线：每个存储都用临时目录，用假的代理程序代替真实命令行。打开 SQLite 文件的测试（`channel-note`、`antigravity`、`codex-app-thread`、`model-remedy`）需要 Node ≥ 22.13，所以 `npm test` 也需要。有些测试会在临时存储里启动脱离父进程的工作进程；运行被中断时，请检查有没有遗留的 `node … run-task` 进程。
 
 ## 文件结构
 

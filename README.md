@@ -54,9 +54,14 @@ identity the bridge verifies itself, and work orders delivered through a separat
   away and send the result back).
 - **Session delivery** (`bridge_session_send` / `say`): put a message *into* a specific conversation
   so the agent answers with that conversation's full context. The bridge picks the delivery path:
-  `codex queue` for threads owned by the Codex desktop app, the inbox of a Claude conversation that is
-  listening, or a headless resume otherwise. One message in flight per conversation; further ones
-  queue, can be merged into one turn, edited, reordered or withdrawn.
+  `codex queue` for threads the Codex desktop app has taken over, the inbox of a Claude conversation
+  that is listening, or a headless resume otherwise. A thread counts as taken over when it was made in
+  the app, the app holds its writer lock, or the app's own state database shows it in a sidebar
+  section, pinned or opened there; a queued message for such a thread that the app is not holding is
+  then woken in the background (see [Codex desktop threads](#codex-desktop-threads-queue-and-wake)).
+  A headless Codex resume keeps the thread's own last model and reasoning effort instead of the global
+  default. One message in flight per conversation; further ones queue, can be merged into one turn,
+  edited, reordered or withdrawn.
 - **Listeners** (`/listen`, `agent-bridge wait`): a Claude conversation runs `wait` in the background;
   it exits (or, with `--follow`, prints one line) when a message for that conversation arrives, which
   wakes the conversation even when it is idle.
@@ -66,7 +71,9 @@ identity the bridge verifies itself, and work orders delivered through a separat
 - **Expectations and awaited replies**: a coordinating conversation records what it expects each
   Codex thread to be doing; the node compares that with what the thread's transcript shows and reports
   mismatches once. Questions can be marked as awaiting a reply; the bridge tracks whether the reply
-  actually reached the asker and reminds otherwise.
+  actually reached the asker and reminds otherwise, also for questions sent to another machine.
+  Follow-up messages after a first answer, and controlled orders whose thread stopped without a final
+  report, are reminded too.
 - **Multi-host**: one machine runs a hub, every machine runs a node. Tools take an optional
   `host` argument. The hub listens on one LAN address only, every request needs the machine's token,
   and the hub, not the payload, decides which machine a message came from. Each machine decides what
@@ -94,16 +101,63 @@ control script before anything is stored or started.
   written idempotently (one copy per attempt, even after crashes or concurrent calls), and the
   listener's read produces an HMAC-signed read receipt. A stop barrier (`controlled-barrier`) confirms
   that nothing is still being printed after the control side stopped a line.
+- **Continuation notes add to an open order without a new one.** The control side records the
+  liaison's note and its proof first; `agent-bridge channel-note` re-checks it read-only and puts the
+  exact text into the Codex worker's queue once, with a receipt. An ordinary `bridge_send` to a worker
+  line is not a substitute.
+- **Model ledger.** Every turn of the controlled Codex lines is recorded with its model and effort, and
+  checked against a floor; a below-floor turn can be redone, dry run first. See
+  [docs/model-ledger.md](docs/model-ledger.md).
 
 The design notes for this part are in
-[docs/managed-channel-claude.md](docs/managed-channel-claude.md).
+[docs/managed-channel-claude.md](docs/managed-channel-claude.md), including
+[continuation notes](docs/managed-channel-claude.md#continuation-notes-into-an-open-work-order-channel-note)
+and [what happens after a hand-off](docs/managed-channel-claude.md#after-the-hand-off-report-due-follow-ups-and-cross-machine-replies).
+
+## Codex desktop threads: queue and wake
+
+`codex queue` only puts a message into a thread's queue; the desktop app runs it when it resumes the
+thread, which normally happens when the user opens it. Opening `codex://threads/<id>` resumes it too,
+but brings the window to the front. `agent-bridge codex wake` starts a thread's queued messages in the
+background instead:
+
+```powershell
+node bin/agent-bridge.js codex wake 11111111-1111-4111-8111-111111111117 --wait 20
+```
+
+It first reads the thread's queue through a short-lived `codex app-server` (`thread/queue/list`). If
+nothing is queued it does nothing (`--force` opens the link anyway). Otherwise it opens
+`codex://threads/wake/<id>` through the system URL handler, which makes the app resume the thread
+without navigating or focusing a window. With `--wait N` (at most 600 seconds) it polls the queue until
+it is empty, meaning the turn has started. The thread can be given as an id, a prefix of a local thread
+id, or a `codex://threads/<id>` link. It prints
+`{thread, link, queued, woken, started?, check_error?, note}` and exits with code 3 when nothing was
+woken or the queue did not drain in time.
+
+The bridge does the same on its own after queueing a message into an app thread the app is not holding
+(`codex.wakeAfterQueue: false` in `config.json` turns this off). Headless resume (`codex exec resume`)
+is kept only for threads the app has not taken over.
+
+Limits: the wake link and the queue protocol are not documented by Codex (they were read from the app
+and checked with one app version) and may change. Windows and macOS only. In role mode only a verified
+hub or service line may run it. Tests: `node test/codex-wake.js`, `node test/codex-app-thread.js`.
+
+## Antigravity conversations
+
+The bridge can also send text into a Google Antigravity conversation on the same machine and read its
+answers (CLI `agent-bridge antigravity`, MCP tool `bridge_antigravity`). It uses Antigravity's own
+command-line program and reads the conversation file read-only; the text arrives there as a system
+message. Windows install path by default, this machine only, and based on undocumented formats. See
+[docs/antigravity.md](docs/antigravity.md).
 
 ## Requirements
 
 - **Node.js ≥ 18** for the core (messaging, tasks, session delivery, watches, multi-host). No npm
   dependencies.
 - **Node.js ≥ 22.13** if you enable the controlled channel (it loads `node:sqlite` for read-only
-  checks of the control database). Last verified on Node 24.
+  checks of the control database), and for reading Antigravity conversations. Telling which Codex
+  threads the desktop app has taken over also reads the app's state database through `node:sqlite`;
+  on older Node that check is skipped. Last verified on Node 24.
 - **Windows** is the platform it was built and used on (Windows 11). Several parts are Windows-only:
   - **sender identity verification** reads process information through PowerShell
     (`Get-CimInstance Win32_Process`); on other systems no identity can be verified, so with the
@@ -180,6 +234,7 @@ node bin/agent-bridge.js say codex latest --cwd path\to\project --wait 300 "How 
 | `bridge_codex_threads` | Read-only list of Codex desktop threads (via `codex app-server`, `thread/list` only) |
 | `bridge_hosts` | Machines on the hub, who is online, whether their CLIs are signed in |
 | `bridge_listen_status` / `bridge_wake` | Controlled channel: is a target listening; register a secretary's wake-up of a worker |
+| `bridge_antigravity` | Send to / read a Google Antigravity conversation on this machine; aliases ([docs](docs/antigravity.md)) |
 
 ## CLI
 
@@ -189,11 +244,13 @@ node bin/agent-bridge.js say codex latest --cwd path\to\project --wait 300 "How 
 |---|---|
 | Setup | `install`, `doctor` |
 | Used by the agents | `serve`, `hook`, `wait` (listener; `--follow`, `--status`, `--stop`), `run-task`, `rules` |
-| For the human | `log`, `send`, `tasks`, `task`, `assign`, `sessions`, `read`, `say`, `codex-threads` |
+| For the human | `log`, `send`, `tasks`, `task`, `assign`, `sessions`, `read`, `say`, `codex-threads`, `codex wake` |
+| Other agents | `antigravity alias / aliases / read / send` |
 | Queues | `queue list / edit / append / move / withdraw / push / clear` |
 | Follow-up | `watch`, `expect`, `handed` |
 | Multi-host | `hub init / add-host / remove-host / list / firewall / serve`, `join`, `leave`, `node`, `autostart`, `allow`, `hosts` |
-| Controlled channel | `listen-status`, `wake`, `controlled-barrier`, `claude-queue` (adapter, also `bin/claude-queue.cmd`), `channel-enqueue` |
+| Controlled channel | `listen-status`, `wake`, `controlled-barrier`, `claude-queue` (adapter, also `bin/claude-queue.cmd`), `channel-enqueue`, `channel-note-capabilities`, `channel-note`, `channel-note-receipt` |
+| Model ledger | `models` (query), `models plan <turn_id>` / `models drill` (dry run), `models plan <turn_id> --run` |
 
 ## Configuration
 
@@ -216,7 +273,10 @@ Prompts are passed on stdin. Other top-level settings (all optional):
 | `watchIdleMinutes` | 5 | "All watched threads idle" notice; 0 turns it off |
 | `expectIdleMinutes`, `expectFinishedMinutes`, `expectQueueMinutes`, `expectStaleTurnMinutes` | 10, 1, 30, 60 | Thresholds of the expected-vs-observed check |
 | `expectReplyDeliverMinutes`, `expectReplyNoListenerMinutes`, `expectReplyStopMinutes` | 10, 1, 15 | When to remind about an awaited reply that was not delivered or never came |
+| `expectRemoteNoReplyMinutes` | 30 | Reminder for an awaited reply from another machine that never came |
 | `expectCheckMinutes` | 1 | Documented check interval, currently ignored (see open issue 4) |
+| `codex.wakeAfterQueue` | on | Wake an app thread in the background after queueing into it; `false` turns it off |
+| `modelPolicy` | on in role mode | Model ledger: `enabled`, `floor`, `ranks`, `serviceLines`, `lines`, `exempt`, `since`, `autoRollback` — see [docs/model-ledger.md](docs/model-ledger.md) |
 | `outboundVerify`, `trustedClaudeParents` | off | Verify senders before anything leaves for another machine |
 | `managedChannel` | off | Controlled channel: `config` (runtime JSON with the control script paths), `lines`, `rolesEnabled`, `trustedClaudeParents`, `queueAdmins`, `monitorAdmins`, `codexVerifySeconds` (120) — see the [design notes](docs/managed-channel-claude.md) |
 
@@ -284,12 +344,15 @@ real CLIs, and a hub on `127.0.0.1` for the multi-host cases. No tokens are spen
 conversation is touched.
 
 ```powershell
-npm test                      # test/smoke.js and test/multihost.js
-node test/remote-sessions.js  # any single file in test/ can be run on its own
+npm test                      # smoke, multihost, antigravity, codex-wake, codex-app-thread, model-ledger, model-remedy
+node test/channel-note.js     # any single file in test/ can be run on its own
 ```
 
 The controlled-channel tests (`test/managed-*.js`, `remote-sessions`, `secretary-handed`) need
-Node ≥ 22.13 and Python 3, and the identity tests rely on Windows process information.
+Node ≥ 22.13 and Python 3, and the identity tests rely on Windows process information. The tests that
+open SQLite files (`channel-note`, `antigravity`, `codex-app-thread`, `model-remedy`) also need Node ≥ 22.13, so
+`npm test` does too. Some tests start detached worker processes in their temporary stores; if a run is
+interrupted, check for leftover `node … run-task` processes.
 
 ## Repository layout
 
@@ -305,9 +368,13 @@ src/expect.js           expectations, awaited replies, reminders
 src/hub.js, node.js, remote.js   multi-host hub, per-machine node, remote calls
 src/controlled.js, identity.js, codex-verify.js, claude-queue.js, pointers.js, wake.js
                         controlled channel: routing, identity, verification, hand-off, notices, wake-ups
+src/channel-note.js     controlled continuation notes
+src/models.js, remedy.js  model ledger, model floor and the redo of below-floor turns
+src/codexwake.js        waking a Codex desktop thread's queue in the background
+src/antigravity.js      Google Antigravity conversations
 templates/              AGENTS.md / CLAUDE.md snippet (Chinese in templates/zh-CN/), /listen skill
 test/                   offline end-to-end tests
-docs/                   design notes for the controlled channel (Chinese versions in docs/zh-CN/)
+docs/                   controlled channel design notes, model ledger, Antigravity (Chinese versions in docs/zh-CN/)
 ```
 
 ## License

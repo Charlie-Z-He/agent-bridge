@@ -409,6 +409,86 @@ a stub that records payloads; a verifier can point `CHANNEL_REMOTE_CONTROL` at t
 which creates an isolated SQLite database and checks replies, withdrawal and display),
 `test/await-cancelled.js`.
 
+## Continuation notes into an open work order (`channel-note`)
+
+**What it solves.** A controlled work order has been delivered to a Codex worker line, has no report
+yet, and the worker is waiting on something (an environment, a decision). The liaison needs to add a
+short note, such as "the environment is back, carry on with the original order", without opening a new
+order. An ordinary `bridge_send` or `say` to the worker line is not a substitute: it is not tied to the
+order in the control database and carries no proof. A continuation note is the bridge path that is.
+
+**Flow (protocol `controlled-continuation-v1`).** The control script first records the liaison's intent
+in the control database (a `history` row of kind `continuation-note` holding the sender, the line, the
+text and `proof_sha256`). Then, still inside its own write transaction, it calls:
+
+```powershell
+node bin/agent-bridge.js channel-note-capabilities        # prints {"protocol":"controlled-continuation-v1"}
+node bin/agent-bridge.js channel-note < packet.json       # packet on stdin, receipt on stdout
+```
+
+The packet has exactly these fields: `protocol`, `dispatch_id`, `sequence` (the `history` row),
+`sender`, `line`, `message`, `sha256` (of `message`) and `proof`. Before anything is written, the bridge
+checks read-only against the control database that the sender is the bound main liaison, the line is a
+registered worker line, the row at `sequence` is a continuation intent for this order with the same
+sender and line, the SHA-256 of `proof` equals the recorded `proof_sha256`, `message` is exactly the
+recorded text under the fixed heading (`【受控续做说明｜来源 <sender>｜原单 <order>｜控制库序号 <sequence>】`,
+"controlled continuation note · from · original order · control sequence"), the order belongs to the
+line, is delivered and has no report, and neither the line, the liaison nor `*` is stopped. Any mismatch
+makes the command fail with nothing written.
+
+**Delivery and receipt.** Only Codex worker lines are delivered to: the exact message goes once into the
+thread's Codex native queue, and only if the thread is a desktop queue thread and not busy. Claude lines,
+and busy or unsuitable threads, get `not-written` with a reason. The receipt is
+`{protocol, dispatch_id, sequence, line, sha256, status, receipt_id | reason}`, with `status` either
+`accepted` (`receipt_id` is `codex-queue:<id>`) or `not-written`. The bridge never writes the control
+database and never delivers later in the background.
+
+**Exactly once per sequence.** A local record per (control database, sequence) is written to
+`~/.agent-bridge/channel-notes.json` *before* the queue call. Calling again with the same packet returns
+the same receipt and queues nothing. A sequence cannot be reused for different text. If the queue call's
+outcome is unknown (it may or may not have written), the record stays `sending`, the command fails, and
+the note is never sent again automatically; reconcile with the local record instead:
+
+```powershell
+node bin/agent-bridge.js channel-note-receipt 12          # the local record for sequence 12, or null
+```
+
+The proof itself is never stored.
+
+**Try it.** `node test/channel-note.js` builds an isolated control database and replaces the queue call;
+it covers delivery, idempotence, the unknown-outcome case and each refusal. It needs Node ≥ 22.13.
+
+**Limits.** Codex worker lines only (Claude lines have no note path yet). Requires role mode, a
+configured control runtime and the external control script, which records the intent and calls these
+commands; none of that is in this repository.
+
+## After the hand-off: report due, follow-ups and cross-machine replies
+
+- **Report due.** A thread that holds a handed-over controlled order (task status `awaiting_report`) is
+  checked even if nobody registered an expectation for it. When it has finished a turn after the
+  hand-off and stayed quiet for `expectFinishedMinutes`, but the control database has no final report,
+  one alert per order (`report_due:<order>`) tells the liaison to collect the report from the line's
+  evidence folder, or to treat it as not filed.
+- **Follow-ups.** After its first answer, a conversation may send more ("sent a follow-up", for example
+  the finished work). No awaited reply covers those, so they used to sit unread. The prompt hook now
+  shows a conversation the undelivered follow-ups addressed to it (for the liaison, to any of its
+  session ids), and a follow-up to the liaison that is still unseen after `expectReplyDeliverMinutes`
+  is reminded once.
+- **Direct replies across machines.** A listening Claude conversation that received a message from
+  another machine may answer with `bridge_send` (`host` = that machine, `reply_to` = the message). The
+  answer goes straight there; the local MCP server records a receipt that closes the delivery task, so
+  the conversation's queue moves on and the answer is not relayed a second time. This applies only to the
+  verified target session of that delivery, answering the machine and session that asked.
+- **Awaited replies across machines.** `bridge_session_send` with `host` and `expect_reply: true` keeps
+  the awaited reply on the asking machine, where the answer arrives, matched by task id and sending host.
+  The other machine's thread cannot be observed from here, so there is one reminder after
+  `expectRemoteNoReplyMinutes` (30) if nothing came back.
+- A thread's "in a turn" state is now taken only from its last turn event, so a start whose end was
+  never written no longer keeps a controlled hand-off waiting for good.
+
+Tests: `test/report-due.js`, `test/followup-hook.js`, `test/direct-reply.js`, `test/await-remote.js`,
+`test/open-turn.js`.
+
 ## Paths the bridge cannot block, only detect
 
 1. The Claude desktop app's own cross-session messaging and session starting: `SendMessage`,

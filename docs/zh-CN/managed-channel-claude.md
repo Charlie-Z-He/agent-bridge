@@ -226,6 +226,43 @@
 
 测试：`test/secretary-handed.js`、`test/remote-sessions.js`（两节点和回环枢纽；默认用记录载荷的桩，验证器另以 CHANNEL_REMOTE_CONTROL 指定真实控制脚本、新建隔离 SQLite 并核答复、撤销与显示）、`test/await-cancelled.js`。
 
+## 向未结的派工单补续做说明（`channel-note`）
+
+**解决什么问题**：一张受控派工单已投给 Codex 工作线、尚无回报，工作线在等某件事（环境、决定）。联络线需要补一句简短说明，例如“环境已恢复，请按原单继续”，而不另开新单。普通的 `bridge_send` 或 `say` 发给工作线不能替代它：那样的消息和控制库里的这张单没有关联，也不带证明。续做说明就是为此设的桥接路径。
+
+**流程（协议 `controlled-continuation-v1`）**：控制脚本先把联络线的意图记进控制库（`history` 里一行，类型 `continuation-note`，含发送方、目标线、正文和 `proof_sha256`），然后仍在自己的写事务里调用：
+
+```powershell
+node bin/agent-bridge.js channel-note-capabilities        # 输出 {"protocol":"controlled-continuation-v1"}
+node bin/agent-bridge.js channel-note < packet.json       # 标准输入收固定包，标准输出给收据
+```
+
+包里恰好是这些字段：`protocol`、`dispatch_id`、`sequence`（`history` 行号）、`sender`、`line`、`message`、`sha256`（`message` 的摘要）和 `proof`。写任何东西之前，桥接以只读方式对照控制库核对：发送方是绑定的主联络线；目标是登记的工作线；`sequence` 那一行是本单的续做意图，发送方和目标线一致；`proof` 的 SHA-256 等于登记的 `proof_sha256`；`message` 恰为固定抬头（`【受控续做说明｜来源 <发送方>｜原单 <单号>｜控制库序号 <序号>】`）加登记的正文；原单属于该线、已投递、尚无回报；该线、联络线和 `*` 都没有停工。任何一项不符，命令失败，什么都不写。
+
+**投递与收据**：只投给 Codex 工作线：把这条消息原样放进线程的 Codex 原生队列一次，且线程须是桌面队列线程、当时不忙。Claude 线以及忙碌或不合适的线程回 `not-written` 并说明原因。收据为 `{protocol, dispatch_id, sequence, line, sha256, status, receipt_id | reason}`，`status` 为 `accepted`（`receipt_id` 形如 `codex-queue:<id>`）或 `not-written`。桥接从不写控制库，也不在后台延后投递。
+
+**每个序号只投一次**：每个（控制库, 序号）在调用队列**之前**先在 `~/.agent-bridge/channel-notes.json` 写一条本地记录。同一个包再调用一次，返回同一张收据，不再排队；同一序号不能换正文再用。队列调用结果不明（可能写了也可能没写）时，记录停在 `sending`，命令失败，之后也不会自动重发，改为按本地记录对账：
+
+```powershell
+node bin/agent-bridge.js channel-note-receipt 12          # 序号 12 的本地记录，没有则为 null
+```
+
+证明本身从不保存。
+
+**试一下**：`node test/channel-note.js` 建一个隔离的控制库并替换队列调用，覆盖正常投递、幂等、结果不明和各种拒绝情形。需要 Node ≥ 22.13。
+
+**限制**：只投 Codex 工作线（Claude 线还没有续做说明的投递路径）。需要角色模式、已配置的控制运行时，以及负责记录意图并调用这些命令的外部控制脚本；这些都不在本仓库里。
+
+## 交接之后：回报催收、追加消息与跨机直答
+
+- **回报催收**：持有已交接受控单的线程（任务状态 `awaiting_report`）即使没人登记预期也会被检查。它在交接之后答完一轮、静默达到 `expectFinishedMinutes`，而控制库仍没有最终回报时，每张单提醒一次（`report_due:<单号>`），请联络线到该线登记的证据目录收件，没有回报文件则按未交回报处理。
+- **追加消息**：对话在第一次答复之后还可能再发消息（“sent a follow-up”，例如做完的结果）。这类消息不在任何等答复项里，以前会一直没人看。现在提示词钩子会把发给本对话、尚未送达的追加消息列出来（联络线的几个会话号都算本人）；发给联络线的追加消息过了 `expectReplyDeliverMinutes` 仍未送达时提醒一次。
+- **跨机直答**：正在监听的 Claude 对话收到另一台电脑投来的消息后，可以用 `bridge_send`（`host` 为那台电脑、`reply_to` 为原消息）直接回答。答复直接送到那台电脑；本机 MCP 服务器记一条收据，把这次投递的任务收尾，对话的队列因此继续往下走，答复也不会被再转发一次。只适用于这次投递经核验的目标会话，回给提问的那台电脑和那个会话。
+- **跨机等答复**：`bridge_session_send` 带 `host` 和 `expect_reply: true` 时，等答复项留在提问这台电脑上（答复也送到这里），按任务号和发送方主机匹配。从这里看不到对方电脑上的线程，所以超过 `expectRemoteNoReplyMinutes`（30）分钟仍没有答复时提醒一次。
+- 线程是否“在一轮中”现在只看最后一个轮次事件，开始了却没写结束的一轮不会再让受控交接永远等下去。
+
+测试：`test/report-due.js`、`test/followup-hook.js`、`test/direct-reply.js`、`test/await-remote.js`、`test/open-turn.js`。
+
 ## 仍然只能检测、桥接拦不住的路径
 
 1. Claude 桌面应用自带的跨会话消息与开会话：`SendMessage`、`mcp__ccd_session_mgmt__send_message`、`mcp__ccd_session__start_session` 等。它们不经过桥接，只能从会话记录事后检测；要硬拦只能靠下面 S5 的钩子。

@@ -29,6 +29,7 @@
 | `bridge_task_create` | 给对方派任务。`mode: "inbox"` 进收件箱等对方领取；`mode: "dispatch"` 立即在后台无头启动对方执行，完成后结果自动回传 |
 | `bridge_task_list` / `bridge_task_get` | 查看任务 |
 | `bridge_task_claim` / `bridge_task_update` | 领取任务、写进度、标记完成并提交结果（创建者会收到通知） |
+| `bridge_antigravity` | 向本机的 Google Antigravity 对话发消息、读取回答、登记别名（见 [docs/zh-CN/antigravity.md](docs/zh-CN/antigravity.md)） |
 
 ### 两种派任务方式
 
@@ -45,9 +46,9 @@ node bin/agent-bridge.js say codex latest --cwd path\to\project --wait 300 "你�
 
 | 对话来源 | 投递方式 | 效果 |
 |---|---|---|
-| **Codex 桌面应用里的线程**（`originator: "Codex Desktop"`；或由 `codex exec` 创建、之后在应用里打开、应用持有其写入锁 `~/.codex/thread-writer-locks/<id>.lock` 的线程） | `codex queue` | 无头续接若仍报 "active writer / thread-store conflict"，自动改走 `codex queue`（任务记 `dispatch.resume_conflict`）。由应用自己执行这一轮，**打开的窗口里实时显示**消息、思考和回复；线程忙时消息排队，空闲后自动执行。桥接器只监视记录，取回这条消息对应的回复。如果应用把这条消息和另一条消息（例如别处直接送进线程的、或同一线程 Codex 自己队列里的）放进同一轮，回复可能只处理了另一条：回复照常送回，末尾附一句“这一轮还混入了别的消息”，由收件方决定是否再问；不再自动重投（重投要多耗一整轮，用户插话时尤其浪费）。任务里记 `dispatch.shared_turn`（同轮的其他消息）。提到本任务号的消息视为同一请求的重发，不算混入。 |
+| **Codex 桌面应用接管的线程**（`originator: "Codex Desktop"`；应用持有其写入锁 `~/.codex/thread-writer-locks/<id>.lock` 的线程；或应用自己的状态库 `~/.codex/state_<n>.sqlite` 显示它在侧栏分区里、已置顶或在应用里打开过的线程，包括由 `codex exec` 创建、之后在应用里打开、应用此刻已卸载的线程） | `codex queue` | 排进应用此刻没有持有的线程后，桥接会在后台唤醒它（见下文 `codex wake`；`config.json` 里 `codex.wakeAfterQueue: false` 关闭）。无头续接若仍报 "active writer / thread-store conflict"，自动改走 `codex queue`（任务记 `dispatch.resume_conflict`）。由应用自己执行这一轮，**打开的窗口里实时显示**消息、思考和回复；线程忙时消息排队，空闲后自动执行。桥接器只监视记录，取回这条消息对应的回复。如果应用把这条消息和另一条消息（例如别处直接送进线程的、或同一线程 Codex 自己队列里的）放进同一轮，回复可能只处理了另一条：回复照常送回，末尾附一句“这一轮还混入了别的消息”，由收件方决定是否再问；不再自动重投（重投要多耗一整轮，用户插话时尤其浪费）。任务里记 `dispatch.shared_turn`（同轮的其他消息）。提到本任务号的消息视为同一请求的重发，不算混入。 |
 | **正在监听的 Claude 对话**（在里面执行过 `/listen`） | 投进它的收件箱 | 监听进程把它唤醒，这一轮在**桌面应用打开的窗口里实时进行**，需要用户确认时用户就在那个窗口回答。它用 `bridge_send`（`reply_to`）回复，桥接器转给发送方；之后的补充回复（例如用户批准后给出的结果）也会继续转发。不需要命令行登录。 |
-| 其他（`codex exec` 创建的线程、未监听的 Claude 会话） | `codex exec resume <id> -` / `claude -p --resume <id>` | 后台单独进程无头续接；应用窗口不会实时显示，用户也无法在这一轮里回答。Claude 这一轮会被告知不要动 `/listen` 等后台命令。 |
+| 其他（应用没有接管的 `codex exec` 线程、未监听的 Claude 会话） | `codex exec resume <id> -` / `claude -p --resume <id>` | 后台单独进程无头续接；应用窗口不会实时显示，用户也无法在这一轮里回答。Codex 的无头续接沿用该线程最后一轮的模型和推理强度，不用全局默认，并在结果里注明。Claude 这一轮会被告知不要动 `/listen` 等后台命令。 |
 
 - **忙碌检查**（仅无头续接）：对话正在进行中或 30 秒内刚写入过会拒绝发送，避免和打开的应用同时写同一个对话；确认空闲时可加 `--force` / `force: true`。queue 和监听投递不受此限制。同一对话同时只允许一条在途消息；加 `queue: true` 时不报错，而是排进这个对话的队列，轮到时自动送出；`priority: "front"` 直接排到所有等待中的消息前面（仍要等正在投递的那条回复完）。
 - **Codex 线程列表（只读）**：`bridge_codex_threads` / `agent-bridge codex-threads [--cwd 目录] [--archived|--active] [--search 文字] [--limit N] [--emptied] [--json]`。临时启动一个 `codex app-server`，只调用 `thread/list`，用完即关（协议是 Codex 标为 experimental 的接口，按 codex-cli 0.171.0-alpha.13 核对）。每个线程列出标题、是否归档、更新时间、工作目录；在 Codex 管理的 worktree 里的线程，还会标出 worktree 是否已被自动清理清空（只剩 `.codex-worktree-name`），以及推测的快照（主仓库 `refs/codex/snapshots/<worktree 路径的 SHA-1>`，这是推断出来的规则，官方没有说明；能否恢复以 Codex 应用里的恢复选项为准）。
@@ -63,6 +64,24 @@ node bin/agent-bridge.js say codex latest --cwd path\to\project --wait 300 "你�
 - `fork`（仅 Claude）：在对话副本里回答，原对话不动。
 - 回复超时由 `dispatchTimeoutMinutes` 控制（默认 60 分钟）。
 - Claude 一侧需要命令行已登录（见下文“已知限制”）。
+
+### 在后台唤醒 Codex 桌面线程的队列（`codex wake`）
+
+`codex queue` 只是把消息放进线程的队列；桌面应用要在恢复这个线程时才执行它，通常是用户打开它的时候。打开 `codex://threads/<id>` 也能让它恢复，但会把窗口切到前台。`agent-bridge codex wake` 改为在后台启动线程里排队的消息：
+
+```powershell
+node bin/agent-bridge.js codex wake 11111111-1111-4111-8111-111111111117 --wait 20
+```
+
+它先经一个临时的 `codex app-server`（`thread/queue/list`）读线程的队列。队列为空就什么都不做（`--force` 仍然打开链接）；否则经系统的链接处理程序打开 `codex://threads/wake/<id>`，应用随即在后台恢复线程，不跳转、不抢焦点。加 `--wait N`（最多 600 秒）时反复查队列，直到队列清空，即这一轮已开始。线程可写完整 id、本机线程 id 的前缀或 `codex://threads/<id>` 链接。输出 `{thread, link, queued, woken, started?, check_error?, note}`；没有唤醒，或等到期限队列仍未清空时，退出码为 3。
+
+桥接自己往应用此刻没有持有的应用线程里排消息后，也会这样唤醒它（`codex.wakeAfterQueue: false` 关闭）。无头续接（`codex exec resume`）只保留给应用没有接管的线程。
+
+限制：唤醒链接和队列协议都没有 Codex 官方文档（是从应用里读出来、并按一个应用版本核对的），可能变化。只支持 Windows 和 macOS。角色模式下只有经核验的主线或服务线能运行。测试：`node test/codex-wake.js`、`node test/codex-app-thread.js`。
+
+### Antigravity 对话
+
+桥接也能向本机的 Google Antigravity 对话发文字并读取回答（命令行 `agent-bridge antigravity`，MCP 工具 `bridge_antigravity`）。它调用 Antigravity 自带的命令行程序，只读打开对话文件；文字在对话里以系统消息出现。默认按 Windows 安装路径查找，只限本机，依赖未公开的格式。详见 [docs/zh-CN/antigravity.md](docs/zh-CN/antigravity.md)。
 
 ### 让 Claude 实时收到 Codex 的消息（`/listen`）
 
@@ -145,6 +164,7 @@ hook 提示里会显示本对话的会话 ID，并只统计本对话能看到的
     - ② 放进联络线的收件箱。联络线对话下次收到用户消息时，钩子直接列出未送达答复的正文（截断）和 msg id，并记为送达。
 
     登记了秘书之后，预期不一致的通知也同样抄送秘书。
+  - 跨机：发往另一台电脑会话的问题（`bridge_session_send` 带 `host` 和 `expect_reply: true`），等答复项留在本机，超过 `expectRemoteNoReplyMinutes`（30）分钟没有答复时提醒一次。对方在第一次答复后又发来的追加消息、已交接却停下而没交最终回报的受控单，也会提醒。见[交接之后](docs/zh-CN/managed-channel-claude.md#交接之后回报催收追加消息与跨机直答)。
 - **合并唤醒**：监听者收到第一条消息后，等到 4 秒内没有新消息（最多 20 秒）再唤醒，一批消息只唤醒一次。
 - **限制输出长度**：唤醒最多列出 10 条，每条正文最多 1500 字符，超长时保留开头和结尾、省略中间（结尾常是失败项、未验证项）；🔔 / 🛑 通知本身已控制长度，最多显示 12000 字符；仅供参考的消息只显示一行摘要。`bridge_inbox` 默认最多 20 条、每条截到 2000 字符（`max_chars: 0` 取全文）。
 
@@ -273,6 +293,9 @@ dispatch 时运行的命令。默认值：
 - CLI 不在 PATH 时，把 `bin` 写成完整路径（如 `%APPDATA%\npm\codex.cmd`），或设置环境变量 `AGENT_BRIDGE_CLAUDE_BIN` / `AGENT_BRIDGE_CODEX_BIN`。
 - 无头运行时 Claude 不能弹窗请求权限：`acceptEdits` 允许改文件但会拒绝大多数 shell 命令。要让它能跑命令，可在 `args` 里加 `--allowedTools "Bash(npm test:*)"` 之类，或在可信项目中使用 `--permission-mode bypassPermissions`（风险自负）。
 - 其他环境变量：`AGENT_BRIDGE_HOME`（存储目录）、`CLAUDE_CONFIG_DIR`、`CODEX_HOME`。
+- `codex.wakeAfterQueue`（默认开）：排进应用线程后在后台唤醒；设 `false` 关闭。
+- `expectRemoteNoReplyMinutes`（默认 30）：发往另一台电脑、一直没有答复时的提醒时限。
+- `modelPolicy`（角色模式下默认开）：模型台账的 `enabled`、`floor`、`ranks`、`serviceLines`、`lines`、`exempt`、`since`、`autoRollback`，见 [docs/zh-CN/model-ledger.md](docs/zh-CN/model-ledger.md)。
 
 ## 已知限制
 
@@ -306,8 +329,11 @@ dispatch 时运行的命令。默认值：
 ## 测试
 
 ```powershell
-npm test   # 启动两个 MCP 服务器 + 假的代理程序，覆盖聊天、任务生命周期、dispatch、深度限制、会话读取
+npm test                      # smoke、multihost、antigravity、codex-wake、codex-app-thread、model-ledger、model-remedy
+node test/channel-note.js     # test/ 下任一文件都可以单独运行
 ```
+
+全部离线：每个存储都用临时目录，用假的代理程序代替真实命令行。打开 SQLite 文件的测试（`channel-note`、`antigravity`、`codex-app-thread`、`model-remedy`）需要 Node ≥ 22.13，所以 `npm test` 也需要。有些测试会在临时存储里启动脱离父进程的工作进程；运行被中断时，请检查有没有遗留的 `node … run-task` 进程。
 
 ## 文件结构
 
@@ -321,6 +347,11 @@ src/watch.js          跟踪 Codex 线程，停下且未汇报时通知
 src/hub.js            多台电脑：局域网中转（token、IP 绑定、每台电脑一个信箱）
 src/node.js           多台电脑：每台电脑常驻，转发消息、执行别的电脑发来的调用
 src/remote.js         多台电脑：连接 hub、转发工具调用、权限表
+src/channel-note.js   受控续做说明
+src/models.js         模型台账与模型门槛；src/remedy.js 低于门槛轮次的重做
+src/codexwake.js      在后台唤醒 Codex 桌面线程的队列
+src/antigravity.js    Google Antigravity 对话
+docs/                 受控通道设计说明、模型台账、Antigravity（中文在 docs/zh-CN/）
 templates/            AGENTS.md / CLAUDE.md 片段
 test/smoke.js         端到端测试
 test/multihost.js     两台“电脑”+ hub 的端到端测试
@@ -349,6 +380,11 @@ runtime.json 仅登记 python、script、db 三个绝对路径，分别指向解
 受控件按原桥接队列逐件领取。等待期间只读 SQLite，首次等待 4 秒，随后 8 秒、最多 16 秒；目标空闲且资格仍有效时，最终调用由控制脚本在写事务内再核。桥接任务仅保存令牌的 SHA-256。已交接的任务显示 awaiting_report；查到正式文件收件时显示 report_received，业务验收另计。失败或取消的 ID 永不重发。控制方须先对账，确认未交接后用新 ID 和相应授权派单；结果不确定时继续冻结。
 
 **回退前先停工并清队。** 对每条受管线先运行 `agent-bridge queue clear <线> --all-senders --dry-run` 核范围，再运行 `agent-bridge queue clear <线> --all-senders`。已出桥接队列、正在等目标空闲但尚未交接的件也须核清；clear 和 withdraw --force 对这类件的支持由桥接维护方另行交付。只要仍有可被旧工作器接管的受控件，就应保持受控版本停工，不切回旧代码。否则旧代码可能把“Controlled file dispatch <id>”当普通消息送进真实对话。已经进入 Codex 自身队列的件须另行对账，清桥接记录不等于撤回原生队列。
+
+### 续做说明与模型台账（受控通道）
+
+- **续做说明**：控制端先记下联络线的说明和证明，再调用 `agent-bridge channel-note`；桥接只读复核后把原文放进 Codex 工作线的队列一次，并给出收据。不能用普通 `bridge_send` 代替。详见[续做说明](docs/zh-CN/managed-channel-claude.md#向未结的派工单补续做说明channel-note)。
+- **模型台账**：受控 Codex 线的每一轮都记下模型和推理强度，对照门槛判定；低于门槛的轮次可以重做，先预演（`agent-bridge models plan <turn_id>`）。详见 [docs/zh-CN/model-ledger.md](docs/zh-CN/model-ledger.md)。
 
 ## 许可证
 
